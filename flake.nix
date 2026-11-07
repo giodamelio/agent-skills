@@ -352,6 +352,15 @@
         ];
       };
 
+      # Unread agent-dms reminders as a Claude Code mod: a TypeScript hooks
+      # module drawing a row above the prompt, subjects for the user and only
+      # counts for the agent. Copied as authored, since mkClaudePlugin would
+      # replace the plugin.json whose "types" names the mod's state contract.
+      agent-dms-notify = pkgs.runCommand "agent-dms-notify" {} ''
+        mkdir -p "$out/agent-dms-notify"
+        cp -r ${./plugins/agent-dms-notify}/. "$out/agent-dms-notify/"
+      '';
+
       # Commit-splitting skill bundled with a change-exploration subagent. The
       # single root SKILL.md is the plugin's default skill, so it stays invocable
       # as /jj-split-into-commits (unchanged), and ships agents/explore-changes.md.
@@ -392,9 +401,9 @@
         cp -r ${superpowers}/.claude-plugin ${superpowers}/skills ${superpowers}/hooks "$out/superpowers/"
       '';
 
-      allPlugins = [jj-hooks jj-split-into-commits obsidian unison];
+      allPlugins = [jj-hooks jj-split-into-commits obsidian unison agent-dms-notify];
     in {
-      inherit codex-marketplace validate-skills jj-hunk github-skill-installer jujutsu obsidian-projects update-fork tuicr skill-creator code-review python-expert handoff firefox-extension-dev unison-development remind-me-to agent-dms jj-hooks jj-split-into-commits obsidian unison;
+      inherit codex-marketplace validate-skills jj-hunk github-skill-installer jujutsu obsidian-projects update-fork tuicr skill-creator code-review python-expert handoff firefox-extension-dev unison-development remind-me-to agent-dms jj-hooks jj-split-into-commits obsidian unison agent-dms-notify;
       rust-skills = rust-skills-pkg;
       camofox-cli = camofox-cli-pkg;
       superpowers = superpowers-pkg;
@@ -450,7 +459,7 @@
             [".claude/skills" ".omp/skills" ".pi/skills"])
           + "\n"
           + (mkSkillsShellHook
-            [packages.jj-hooks packages.jj-split-into-commits packages.obsidian packages.unison]
+            [packages.jj-hooks packages.jj-split-into-commits packages.obsidian packages.unison packages.agent-dms-notify]
             [".claude/skills"]);
 
         packages = [

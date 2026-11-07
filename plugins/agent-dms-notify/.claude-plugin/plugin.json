@@ -1,0 +1,6 @@
+{
+  "name": "agent-dms-notify",
+  "version": "0.1.0",
+  "description": "Remind the user of unread agent-dms mail, showing subjects to the user and only counts to the agent",
+  "types": "./types/index.d.ts"
+}
