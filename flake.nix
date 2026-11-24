@@ -33,6 +33,10 @@
       url = "github:obra/superpowers";
       flake = false;
     };
+    planning-with-files = {
+      url = "github:OthmanAdi/planning-with-files";
+      flake = false;
+    };
     smfh = {
       url = "github:feel-co/smfh";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -50,6 +54,7 @@
     camoufox-cli,
     claude-code-daodan,
     superpowers,
+    planning-with-files,
     smfh,
   }: let
     forAllSystems = nixpkgs.lib.genAttrs [
@@ -401,9 +406,18 @@
         cp -r ${superpowers}/.claude-plugin ${superpowers}/skills ${superpowers}/hooks "$out/superpowers/"
       '';
 
-      allPlugins = [jj-hooks jj-split-into-commits obsidian unison agent-dms-notify];
+      # Vendored upstream plugin. Its hooks and commands resolve scripts/ and
+      # templates/ through ${CLAUDE_PLUGIN_ROOT}, so those ship alongside.
+      # Copied as authored for the same reasons as superpowers above.
+      planning-with-files-pkg = pkgs.runCommand "planning-with-files" {} ''
+        mkdir -p "$out/planning-with-files"
+        cp -r ${planning-with-files}/{.claude-plugin,commands,hooks,scripts,skills,templates} "$out/planning-with-files/"
+      '';
+
+      allPlugins = [jj-hooks jj-split-into-commits obsidian unison agent-dms-notify planning-with-files-pkg];
     in {
       inherit codex-marketplace validate-skills jj-hunk github-skill-installer jujutsu obsidian-projects update-fork tuicr skill-creator code-review python-expert handoff firefox-extension-dev unison-development remind-me-to agent-dms jj-hooks jj-split-into-commits obsidian unison agent-dms-notify;
+      planning-with-files = planning-with-files-pkg;
       rust-skills = rust-skills-pkg;
       camofox-cli = camofox-cli-pkg;
       superpowers = superpowers-pkg;
