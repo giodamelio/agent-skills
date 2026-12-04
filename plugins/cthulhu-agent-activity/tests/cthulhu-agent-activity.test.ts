@@ -193,6 +193,32 @@ test('without a key nothing is sent and the session is told why', async ($, on) 
   expect(world.logs.some(l => l.includes('no API key is set'))).toBe(true)
 })
 
+test('a recap is posted as written, and other notices are not', OPTIONS, async ($, on) => {
+  const world = stubWorld(on)
+  await start($)
+  await until(() => world.posts.length === 1)
+  const notice = (name: string, text: string, agentId?: string) =>
+    $.session.append({
+      message: { type: 'system', name, content: [{ type: 'text', text }] },
+      door: 'notice',
+      origin: { kind: 'engine' },
+      uuid: crypto.randomUUID(),
+      ...(agentId && { agentId }),
+    } as never)
+
+  await notice('compact_boundary', 'Compacted.')
+  await notice('away_summary', 'A subagent recap.', 'agent-1')
+  await notice('away_summary', 'We are building the cthulhu plugin; tests pass.')
+  await until(() => world.posts.length === 2)
+  await settle()
+  expect(world.posts).toHaveLength(2)
+  expect(world.posts[1]?.body).toMatchObject({
+    event: 'session-recap',
+    session_id: SESSION,
+    text: 'We are building the cthulhu plugin; tests pass.',
+  })
+})
+
 test('an unparseable reply is recorded and sends nothing', OPTIONS, async ($, on) => {
   const world = stubWorld(on)
   await start($)

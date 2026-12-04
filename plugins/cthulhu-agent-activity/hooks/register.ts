@@ -8,6 +8,7 @@ const STALE_MS = 7 * 24 * 60 * 60 * 1000
 const CLOSED_KEPT = 10
 const FAILURES_KEPT = 20
 const FAILURES = 'failures'
+const RECAP = 'away_summary'
 
 type Task = { ref: string; id: string; title: string }
 type Tracked = { next: number; open: Task[]; closed: string[]; touchedAt: number }
@@ -251,6 +252,20 @@ export const register: Register = (on, options) => {
       .finally(() => {
         session.isChecking = false
       })
+    return result
+  })
+
+  // Claude Code's own recap of the session, written after the person has been away.
+  on('session.append', async ($, e, next) => {
+    const result = await next(e)
+    const { type, name, content } = e.message
+    if (e.agentId || type !== 'system' || name !== RECAP || !canSend()) return result
+    const text = content.flatMap(b => (b.type === 'text' ? [b.text] : [])).join('\n').trim()
+    if (!text) return result
+    void (async () => {
+      const sessionId = await $.session.id()
+      await send($, { ...(await base($, 'session-recap', sessionId)), text })
+    })().catch(error => recordFailure($, { event: 'session-recap', status: 0, detail: describe(error) }))
     return result
   })
 
