@@ -17,9 +17,11 @@ type World = {
   logs: string[]
   status: number
   replies: string[]
-  forks: string[]
+  prompts: string[]
   titles: string[]
   store: Map<string, unknown>
+  messages: unknown[]
+  models: string[]
 }
 
 // The test environment has setTimeout at run time, but its declarations leave it out.
@@ -38,9 +40,11 @@ function stubWorld(on: On, store: Record<string, unknown> = {}): World {
     logs: [],
     status: 200,
     replies: [],
-    forks: [],
+    prompts: [],
     titles: [],
     store: new Map(Object.entries(store)),
+    messages: [],
+    models: [],
   }
   mock.clock(on, { now: NOW })
   on('store.get', ($, e) => ({ value: world.store.get(e.key) }))
@@ -69,8 +73,10 @@ function stubWorld(on: On, store: Record<string, unknown> = {}): World {
   on('process.run', () => ({
     value: { exitCode: 0, stdout: world.titles.join('\n'), stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
   }))
-  on('model.fork', ($, e) => {
-    world.forks.push(e.prompt)
+  on('session.messages', () => ({ value: world.messages }) as never)
+  on('model.complete', ($, e) => {
+    world.prompts.push(e.prompt)
+    world.models.push(e.model)
     const text = world.replies.shift() ?? '{}'
     return { value: { isAnswered: true, text, usage: USAGE } }
   })
@@ -93,9 +99,9 @@ const stop = ($: Engine, extra: Record<string, unknown> = {}) =>
 
 // A stop that lands while the previous check is still sending is skipped, as in a session.
 async function check($: Engine, world: World, reply: string) {
-  const forks = world.forks.length
+  const prompts = world.prompts.length
   world.replies = [reply]
-  while (world.forks.length === forks) {
+  while (world.prompts.length === prompts) {
     await stop($)
     await settle()
   }
@@ -121,24 +127,58 @@ test('a session posts start, its tasks and end with the key and the repo', OPTIO
 
   world.titles = ['{"type":"ai-title","aiTitle":"Auto title"}', '{"type":"custom-title","customTitle":"Mine"}']
   await check($, world, '```json\n{"started":[{"title":"Build the plugin","text":"Moving the probe into the repo."}]}\n```')
-  await until(() => world.posts.length === 2)
-  const started = world.posts[1]?.body
+  await until(() => world.posts.length === 3)
+  const started = world.posts.find(p => p.body.event === 'task-started')?.body
   expect(started).toMatchObject({
-    event: 'task-started',
     title: 'Build the plugin',
     text: 'Moving the probe into the repo.',
     metadata: { session_title: 'Mine', task_check: { usage: USAGE } },
   })
+  expect(world.posts.find(p => p.body.event === 'session-title')?.body).toMatchObject({ title: 'Mine' })
 
   await check($, world, JSON.stringify({ finished: [{ ref: 't1', text: 'Done.' }] }))
-  await until(() => world.posts.length === 3)
-  expect(world.forks[1]).toContain('Open tasks: [{"ref":"t1","title":"Build the plugin"}]')
-  expect(world.posts[2]?.body).toMatchObject({ event: 'task-finished', task_id: started?.task_id })
+  await until(() => world.posts.length === 4)
+  expect(world.prompts[1]).toContain('Open tasks: [{"ref":"t1","title":"Build the plugin"}]')
+  expect(world.posts[3]?.body).toMatchObject({ event: 'task-finished', task_id: started?.task_id })
 
   await $.session.end({ reason: 'prompt_input_exit', sessionId: SESSION, resume: { id: SESSION } })
-  expect(world.posts[3]?.body).toMatchObject({ event: 'session-end', metadata: { reason: 'prompt_input_exit' } })
+  expect(world.posts[4]?.body).toMatchObject({ event: 'session-end', metadata: { reason: 'prompt_input_exit' } })
   expect(world.store.has(`session:${SESSION}`)).toBe(false)
+  expect(world.store.has(`title:${SESSION}`)).toBe(false)
   for (const p of world.posts) expect(p.body.event_id).toMatch(/^[0-9a-f-]{36}$/)
+})
+
+test('Haiku sees only the latest turn, and its usage is tallied', OPTIONS, async ($, on) => {
+  const world = stubWorld(on)
+  world.messages = [
+    { role: 'user', text: 'An earlier request about something else', toolUses: [] },
+    { role: 'assistant', text: 'Earlier answer.', toolUses: [] },
+    { role: 'user', text: 'Add recap events to the plugin', toolUses: [] },
+    {
+      role: 'assistant',
+      text: 'Reading the hooks first.',
+      toolUses: [
+        { tool_use_id: 'a', tool: 'Read', input: { file_path: '/repo/hooks/register.ts' } },
+        { tool_use_id: 'b', tool: 'Bash', input: { command: 'claude plugin test', description: 'Run the plugin tests' } },
+      ],
+    },
+    { role: 'user', text: '', toolUses: [], toolResults: [{ tool_use_id: 'a', text: 'file', isError: false }] },
+    { role: 'assistant', text: 'Recaps now post as session-recap.', toolUses: [] },
+  ]
+  await start($)
+  await until(() => world.posts.length === 1)
+  await check($, world, '{}')
+
+  expect(world.models).toEqual(['haiku'])
+  const prompt = world.prompts[0] ?? ''
+  expect(prompt).toContain('Request: Add recap events to the plugin')
+  expect(prompt).toContain('- Read: /repo/hooks/register.ts')
+  expect(prompt).toContain('- Bash: Run the plugin tests')
+  expect(prompt).toContain('Agent notes along the way: Reading the hooks first.')
+  expect(prompt).toContain('Final reply: Recaps now post as session-recap.')
+  expect(prompt).not.toContain('earlier request')
+  await until(() => world.store.has('task_check_usage'))
+  expect(world.store.get('task_check_usage')).toMatchObject({ checks: 1, input_tokens: 9005, output_tokens: 40 })
 })
 
 test('a resumed session keeps its open tasks and is not announced again', OPTIONS, async ($, on) => {
@@ -149,6 +189,20 @@ test('a resumed session keeps its open tasks and is not announced again', OPTION
   await until(() => world.posts.length === 1)
   expect(world.posts.map(p => p.body.event)).toEqual(['task-updated'])
   expect(world.posts[0]?.body.task_id).toBe('task-1')
+})
+
+test('a task begun and completed in one turn posts start and finish together', OPTIONS, async ($, on) => {
+  const world = stubWorld(on)
+  await start($)
+  await until(() => world.posts.length === 1)
+  const reply = { started: [{ title: 'Count the animals', text: 'Tallying.', finished: true, finished_text: 'Ducklings lead.' }] }
+  await check($, world, JSON.stringify(reply))
+  await until(() => world.posts.length === 3)
+
+  const [, started, finished] = world.posts.map(p => p.body)
+  expect(started).toMatchObject({ event: 'task-started', title: 'Count the animals', text: 'Tallying.' })
+  expect(finished).toMatchObject({ event: 'task-finished', task_id: started?.task_id, text: 'Ducklings lead.' })
+  expect(world.store.get(`session:${SESSION}`)).toMatchObject({ open: [], closed: ['Count the animals'] })
 })
 
 test('stale sessions are pruned from the store at start', OPTIONS, async ($, on) => {
@@ -166,7 +220,40 @@ test('no check runs while background work is still going or in a subagent', OPTI
   await stop($, { background_tasks: [{ type: 'shell', status: 'running' }] })
   await stop($, { agent_id: 'agent-1' })
   await settle()
-  expect(world.forks).toEqual([])
+  expect(world.prompts).toEqual([])
+})
+
+test('a title posts once per change, even while background work is going', OPTIONS, async ($, on) => {
+  const world = stubWorld(on)
+  await start($)
+  await until(() => world.posts.length === 1)
+  const busy = { background_tasks: [{ type: 'shell', status: 'running' }] }
+  const titles = () => world.posts.filter(p => p.body.event === 'session-title').map(p => p.body.title)
+
+  await stop($, busy)
+  await settle()
+  expect(titles()).toEqual([])
+
+  world.titles = ['{"type":"ai-title","aiTitle":"Haiku tournament"}']
+  await stop($, busy)
+  await until(() => titles().length === 1)
+  await stop($, busy)
+  await settle()
+  world.titles.push('{"type":"custom-title","customTitle":"Renamed"}')
+  await stop($, busy)
+  await until(() => titles().length === 2)
+  await stop($, { agent_id: 'agent-1' })
+  await settle()
+
+  expect(titles()).toEqual(['Haiku tournament', 'Renamed'])
+  expect(world.prompts).toEqual([])
+})
+
+test('stale title records are pruned with their sessions', OPTIONS, async ($, on) => {
+  const world = stubWorld(on, { 'title:dead': 'Old' })
+  await start($)
+  await until(() => world.posts.length === 1)
+  expect(world.store.has('title:dead')).toBe(false)
 })
 
 test('a rejected key stops all further posts and says so once', OPTIONS, async ($, on) => {
@@ -178,7 +265,7 @@ test('a rejected key stops all further posts and says so once', OPTIONS, async (
   await $.session.end({ reason: 'other', sessionId: SESSION, resume: { id: SESSION } })
   await settle()
   expect(world.posts).toHaveLength(1)
-  expect(world.forks).toEqual([])
+  expect(world.prompts).toEqual([])
   expect(world.logs.filter(l => l.includes('refused the API key'))).toHaveLength(1)
   expect(world.store.get('failures')).toMatchObject([{ event: 'session-start', status: 401, detail: 'refused' }])
 })
@@ -189,7 +276,7 @@ test('without a key nothing is sent and the session is told why', async ($, on) 
   await stop($)
   await settle()
   expect(world.posts).toEqual([])
-  expect(world.forks).toEqual([])
+  expect(world.prompts).toEqual([])
   expect(world.logs.some(l => l.includes('no API key is set'))).toBe(true)
 })
 
