@@ -8,3 +8,6 @@
 
 # direnv
 .direnv/
+
+# Local secrets
+.env
