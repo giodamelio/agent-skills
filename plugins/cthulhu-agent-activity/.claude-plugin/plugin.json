@@ -1,0 +1,18 @@
+{
+  "name": "cthulhu-agent-activity",
+  "version": "0.1.0",
+  "description": "Log Claude Code sessions and the tasks worked on in them to cthulhu's agent activity feed",
+  "userConfig": {
+    "api_key": {
+      "type": "string",
+      "title": "cthulhu API key",
+      "description": "Ingest-only key for cthulhu's agent activity route"
+    },
+    "url": {
+      "type": "string",
+      "title": "cthulhu ingest URL",
+      "description": "Where agent activity events are posted",
+      "default": "https://cthulhu.carbon.gio.ninja/api/ingest/agent-activity"
+    }
+  }
+}

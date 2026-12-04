@@ -366,6 +366,14 @@
         cp -r ${./plugins/agent-dms-notify}/. "$out/agent-dms-notify/"
       '';
 
+      # Session and task activity posted to cthulhu, as a Claude Code mod.
+      # Copied as authored, since mkClaudePlugin would replace the plugin.json
+      # whose userConfig holds the API key and ingest URL.
+      cthulhu-agent-activity = pkgs.runCommand "cthulhu-agent-activity" {} ''
+        mkdir -p "$out/cthulhu-agent-activity"
+        cp -r ${./plugins/cthulhu-agent-activity}/. "$out/cthulhu-agent-activity/"
+      '';
+
       # Commit-splitting skill bundled with a change-exploration subagent. The
       # single root SKILL.md is the plugin's default skill, so it stays invocable
       # as /jj-split-into-commits (unchanged), and ships agents/explore-changes.md.
@@ -414,9 +422,9 @@
         cp -r ${planning-with-files}/{.claude-plugin,commands,hooks,scripts,skills,templates} "$out/planning-with-files/"
       '';
 
-      allPlugins = [jj-hooks jj-split-into-commits obsidian unison agent-dms-notify planning-with-files-pkg];
+      allPlugins = [jj-hooks jj-split-into-commits obsidian unison agent-dms-notify cthulhu-agent-activity planning-with-files-pkg];
     in {
-      inherit codex-marketplace validate-skills jj-hunk github-skill-installer jujutsu obsidian-projects update-fork tuicr skill-creator code-review python-expert handoff firefox-extension-dev unison-development remind-me-to agent-dms jj-hooks jj-split-into-commits obsidian unison agent-dms-notify;
+      inherit codex-marketplace validate-skills jj-hunk github-skill-installer jujutsu obsidian-projects update-fork tuicr skill-creator code-review python-expert handoff firefox-extension-dev unison-development remind-me-to agent-dms jj-hooks jj-split-into-commits obsidian unison agent-dms-notify cthulhu-agent-activity;
       planning-with-files = planning-with-files-pkg;
       rust-skills = rust-skills-pkg;
       camofox-cli = camofox-cli-pkg;
