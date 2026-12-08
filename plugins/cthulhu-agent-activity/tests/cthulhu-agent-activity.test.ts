@@ -70,8 +70,14 @@ function stubWorld(on: On, store: Record<string, unknown> = {}): World {
     world.logs.push(String(e.text))
     return { value: undefined }
   })
-  on('process.run', () => ({
-    value: { exitCode: 0, stdout: world.titles.join('\n'), stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+  on('process.run', ($, e) => ({
+    value: {
+      exitCode: 0,
+      stdout: world.titles.filter(line => line.includes(String(e.argv[2]))).join('\n'),
+      stderr: '',
+      isStdoutTruncated: false,
+      isStderrTruncated: false,
+    },
   }))
   on('session.messages', () => ({ value: world.messages }) as never)
   on('model.complete', ($, e) => {
