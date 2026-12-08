@@ -22,6 +22,8 @@ type World = {
   store: Map<string, unknown>
   messages: unknown[]
   models: string[]
+  answer: string
+  isBashFailing: boolean
 }
 
 // The test environment has setTimeout at run time, but its declarations leave it out.
@@ -45,6 +47,8 @@ function stubWorld(on: On, store: Record<string, unknown> = {}): World {
     store: new Map(Object.entries(store)),
     messages: [],
     models: [],
+    answer: '{"id":"x"}',
+    isBashFailing: false,
   }
   mock.clock(on, { now: NOW })
   on('store.get', ($, e) => ({ value: world.store.get(e.key) }))
@@ -90,7 +94,11 @@ function stubWorld(on: On, store: Record<string, unknown> = {}): World {
     const headers = (e.init?.headers ?? {}) as Record<string, string>
     world.posts.push({ url: e.url, auth: headers.authorization, body: JSON.parse(String(e.init?.body)) })
     const ok = world.status === 200
-    return { value: { status: world.status, ok, headers: {}, text: ok ? '{"id":"x"}' : 'refused' } }
+    return { value: { status: world.status, ok, headers: {}, text: ok ? world.answer : 'refused' } }
+  })
+  on('tool.call', { tool: 'Bash' }, () => {
+    const result = { stdout: '', stderr: world.isBashFailing ? 'no such todo' : '', interrupted: false }
+    return { result, text: result.stderr, ...(world.isBashFailing && { isError: true }) } as never
   })
   return world
 }
@@ -151,7 +159,58 @@ test('a session posts start, its tasks and end with the key and the repo', OPTIO
   expect(world.posts[4]?.body).toMatchObject({ event: 'session-end', metadata: { reason: 'prompt_input_exit' } })
   expect(world.store.has(`session:${SESSION}`)).toBe(false)
   expect(world.store.has(`title:${SESSION}`)).toBe(false)
-  for (const p of world.posts) expect(p.body.event_id).toMatch(/^[0-9a-f-]{36}$/)
+  for (const p of world.posts) {
+    expect(p.body.event_id).toMatch(/^[0-9a-f-]{36}$/)
+    expect(p.body.links).toBeUndefined()
+  }
+})
+
+test('a claimed todo is linked on every event until the session hands it back', OPTIONS, async ($, on) => {
+  const world = stubWorld(on)
+  const bash = (command: string) => $.tool.call({ tool: 'Bash', command })
+  const worked = (...todos: number[]) => todos.map(n => ({ target: `#${n}`, relation: 'worked-on' }))
+  await start($)
+  await until(() => world.posts.length === 1)
+
+  await bash('ls && git status')
+  world.isBashFailing = true
+  await bash('cth-agent todo claim 7')
+  world.isBashFailing = false
+  await settle()
+  expect(world.posts).toHaveLength(1)
+  expect(world.store.has(`todos:${SESSION}`)).toBe(false)
+
+  await bash('cth-agent todo claim #128 && cth-agent todo claim 156')
+  await until(() => world.posts.length === 3)
+  expect(world.posts.slice(1).map(p => p.body)).toMatchObject([
+    { event: 'todo-claimed', title: 'Claimed #128', links: worked(128, 156) },
+    { event: 'todo-claimed', title: 'Claimed #156', links: worked(128, 156) },
+  ])
+
+  await bash('cth-agent todo claim 128')
+  await check($, world, JSON.stringify({ started: [{ title: 'Link events to todos' }] }))
+  await until(() => world.posts.length === 4)
+  expect(world.posts[3]?.body).toMatchObject({ event: 'task-started', links: worked(128, 156) })
+
+  await bash('cth-agent todo review 128')
+  await check($, world, JSON.stringify({ finished: [{ ref: 't1' }] }))
+  await until(() => world.posts.length === 5)
+  expect(world.posts[4]?.body).toMatchObject({ event: 'task-finished', links: worked(156) })
+
+  await bash('cth-agent todo done #156')
+  await $.session.end({ reason: 'other', sessionId: SESSION, resume: { id: SESSION } })
+  expect(world.posts[5]?.body.links).toBeUndefined()
+  expect(world.store.has(`todos:${SESSION}`)).toBe(false)
+})
+
+test('links the server could not use are recorded as failures', OPTIONS, async ($, on) => {
+  const world = stubWorld(on)
+  await start($)
+  await until(() => world.posts.length === 1)
+  world.answer = JSON.stringify({ id: 'x', unresolved_links: [{ target: '#999', relation: 'worked-on' }] })
+  await $.tool.call({ tool: 'Bash', command: 'cth-agent todo claim 999' })
+  await until(() => world.store.has('failures'))
+  expect(world.store.get('failures')).toMatchObject([{ event: 'todo-claimed', status: 200, detail: expect.stringContaining('#999') }])
 })
 
 test('Haiku sees only the latest turn, and its usage is tallied', OPTIONS, async ($, on) => {

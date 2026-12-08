@@ -36,8 +36,11 @@ const session = { isKeyRejected: false, isChecking: false, isSyncingTitle: false
 
 const sessionKey = (id: string) => `session:${id}`
 const TITLE_PREFIX = 'title:'
+const TODOS_PREFIX = 'todos:'
 // Kept apart from the session record, which a running task check may overwrite.
 const titleKey = (id: string) => `${TITLE_PREFIX}${id}`
+const todosKey = (id: string) => `${TODOS_PREFIX}${id}`
+const TODO_COMMAND = /\bcth-agent\s+todo\s+(claim|review|done|scrap|reopen)\s+#?(\d+)\b/g
 
 const describe = (error: unknown) =>
   error instanceof Error ? error.message : String(error)
@@ -58,7 +61,7 @@ async function post($: EngineInterface, event: Event, timeoutMs: number) {
       headers: { authorization: `Bearer ${config.key}`, 'content-type': 'application/json' },
       body: JSON.stringify(event),
     })
-    .then(r => (r.ok ? { status: r.status } : { status: r.status, detail: r.text.slice(0, 300) }))
+    .then(r => (r.ok ? { status: r.status, body: r.text } : { status: r.status, detail: r.text.slice(0, 300) }))
     .catch(error => ({ status: 0, detail: describe(error) }))
   const timedOut = $.clock.sleep(timeoutMs).then(() => ({ status: 0, detail: `no answer within ${timeoutMs} ms` }))
   return Promise.race([sent, timedOut])
@@ -68,7 +71,10 @@ async function post($: EngineInterface, event: Event, timeoutMs: number) {
 async function send($: EngineInterface, event: Event, timeoutMs = POST_TIMEOUT_MS) {
   if (!canSend()) return
   const r = await post($, event, timeoutMs)
-  if (r.status === 200) return
+  if (r.status === 200) {
+    if (event.links && 'body' in r && r.body !== undefined) await checkLinks($, event, r.body)
+    return
+  }
   if (r.status === 401 || r.status === 403) {
     session.isKeyRejected = true
     $.ui.log(`${PLUGIN}: cthulhu refused the API key (${r.status}), so nothing more is sent until the key changes.`)
@@ -76,8 +82,26 @@ async function send($: EngineInterface, event: Event, timeoutMs = POST_TIMEOUT_M
   await recordFailure($, { event: event.event, ...r })
 }
 
+// The server stores the event anyway and lists the links it could not use.
+async function checkLinks($: EngineInterface, event: Event, body: string) {
+  let unresolved: unknown
+  try {
+    unresolved = (JSON.parse(body) as Record<string, unknown> | null)?.unresolved_links
+  } catch (error) {
+    await recordFailure($, { event: event.event, status: 200, detail: `${describe(error)}: ${body.slice(0, 300)}` })
+    return
+  }
+  if (Array.isArray(unresolved) && unresolved.length) {
+    await recordFailure($, { event: event.event, status: 200, detail: `unresolved_links: ${JSON.stringify(unresolved).slice(0, 300)}` })
+  }
+}
+
+const claimed = async ($: EngineInterface, sessionId: string) =>
+  ((await $.store.get(todosKey(sessionId))) as number[] | undefined) ?? []
+
 async function base($: EngineInterface, event: string, sessionId: string): Promise<Event> {
   const repo = await $.session.repo()
+  const todos = await claimed($, sessionId)
   return {
     event_id: crypto.randomUUID(),
     happened_at: await iso($),
@@ -88,7 +112,26 @@ async function base($: EngineInterface, event: string, sessionId: string): Promi
     model: await $.session.model(),
     working_directory: await $.session.cwd(),
     ...(repo && { repository: repo.remote ?? repo.root }),
+    ...(todos.length > 0 && { links: todos.map(n => ({ target: `#${n}`, relation: 'worked-on' })) }),
   }
+}
+
+// Claiming a todo with cth-agent ties the session's events to it until a review, done, scrap or reopen hands it back.
+async function trackTodos($: EngineInterface, sessionId: string, matches: RegExpMatchArray[]) {
+  const claims: number[] = []
+  let todos = await claimed($, sessionId)
+  for (const [, verb, n] of matches) {
+    const todo = Number(n)
+    if (verb !== 'claim') {
+      todos = todos.filter(t => t !== todo)
+    } else if (!todos.includes(todo)) {
+      todos = [...todos, todo]
+      claims.push(todo)
+    }
+  }
+  if (todos.length) await $.store.set(todosKey(sessionId), todos)
+  else await $.store.delete(todosKey(sessionId))
+  return claims
 }
 
 const load = async ($: EngineInterface, sessionId: string) =>
@@ -112,8 +155,9 @@ async function begin($: EngineInterface, sessionId: string, metadata: Record<str
 async function prune($: EngineInterface) {
   const cutoff = (await $.clock.now()) - STALE_MS
   for (const k of await $.store.keys()) {
-    if (k.startsWith(TITLE_PREFIX) && !(await load($, k.slice(TITLE_PREFIX.length)))) {
-      await $.store.delete(k)
+    const prefix = [TITLE_PREFIX, TODOS_PREFIX].find(p => k.startsWith(p))
+    if (prefix) {
+      if (!(await load($, k.slice(prefix.length)))) await $.store.delete(k)
       continue
     }
     if (!k.startsWith('session:')) continue
@@ -373,7 +417,26 @@ export const register: Register = (on, options) => {
       await send($, { ...(await base($, 'session-end', e.sessionId)), metadata: { reason: e.reason } }, END_TIMEOUT_MS)
       await $.store.delete(sessionKey(e.sessionId))
       await $.store.delete(titleKey(e.sessionId))
+      await $.store.delete(todosKey(e.sessionId))
     }
     return next(e)
+  })
+
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    const result = await next(e)
+    if (!canSend() || result.deny !== undefined || result.isError) return result
+    if (result.result.interrupted || result.result.backgroundTaskId) return result
+    const matches = [...e.command.matchAll(TODO_COMMAND)]
+    if (!matches.length) return result
+    try {
+      const sessionId = await $.session.id()
+      const claims = await trackTodos($, sessionId, matches)
+      void (async () => {
+        for (const todo of claims) await send($, { ...(await base($, 'todo-claimed', sessionId)), title: `Claimed #${todo}` })
+      })().catch(error => recordFailure($, { event: 'todo-claimed', status: 0, detail: describe(error) }))
+    } catch (error) {
+      await recordFailure($, { event: 'todo-tracking', status: 0, detail: describe(error) })
+    }
+    return result
   })
 }
